@@ -1,6 +1,8 @@
 package app.nimbo.backup
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -8,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -22,17 +25,21 @@ import app.nimbo.backup.ui.DownloadTarget
 import app.nimbo.backup.ui.MainTab
 import app.nimbo.backup.ui.NimboApp
 import app.nimbo.backup.ui.NimboTheme
+import app.nimbo.backup.ui.explorer.ExplorerViewModel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : ComponentActivity() {
 
     private var vm: BackupViewModel? = null
+    private val explorerVm: ExplorerViewModel by viewModels()
     private var pendingDownload: DownloadTarget? = null
     private lateinit var pickFolder: ActivityResultLauncher<Intent>
     private lateinit var requestNotifications: ActivityResultLauncher<String>
     private lateinit var scanQr: ActivityResultLauncher<ScanOptions>
     private lateinit var createDocument: ActivityResultLauncher<Intent>
+    private lateinit var pickUploadFiles: ActivityResultLauncher<Array<String>>
+    private lateinit var createExplorerDocument: ActivityResultLauncher<String>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,6 +64,18 @@ class MainActivity : ComponentActivity() {
             val uri = result.data?.data
             if (uri != null && target != null) vm?.saveDownloadTo(target, uri)
         }
+        pickUploadFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                explorerVm.uploadUris(uris)
+            }
+        }
+        createExplorerDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+            if (uri != null) {
+                explorerVm.completeLegacyDownload(uri)
+            } else {
+                explorerVm.clearLegacyDownload()
+            }
+        }
 
         setContent {
             NimboTheme {
@@ -64,32 +83,60 @@ class MainActivity : ComponentActivity() {
                 vm = viewModel
                 val state by viewModel.state.collectAsState()
                 val browse by viewModel.browseState.collectAsState()
+                val explorerState by explorerVm.uiState.collectAsState()
                 var tab by rememberSaveable { mutableStateOf(MainTab.Backups) }
+                var launchedLegacyDownloadId by rememberSaveable { mutableStateOf<String?>(null) }
 
                 LaunchedEffect(tab, state.configured, state.backupScope) {
                     if (!state.configured) return@LaunchedEffect
-                    when (tab) {
-                        MainTab.Files -> if (browse.files.items.isEmpty() &&
-                            !browse.files.loading &&
-                            browse.files.error == null
-                        ) {
-                            viewModel.openFolder(browse.files.folderId)
-                        }
-                        MainTab.Gallery -> if (browse.gallery.items.isEmpty() &&
-                            !browse.gallery.loading &&
-                            browse.gallery.error == null
-                        ) {
-                            viewModel.loadGallery(reset = true)
-                        }
-                        MainTab.Vault -> viewModel.loadVault()
-                        else -> Unit
+                    if (tab == MainTab.Vault) {
+                        viewModel.loadVault()
+                    }
+                }
+
+                LaunchedEffect(explorerState.pendingLegacyDownload) {
+                    val pending = explorerState.pendingLegacyDownload
+                    if (pending == null) {
+                        launchedLegacyDownloadId = null
+                        return@LaunchedEffect
+                    }
+                    if (launchedLegacyDownloadId == pending.fileId) return@LaunchedEffect
+                    launchedLegacyDownloadId = pending.fileId
+                    try {
+                        createExplorerDocument.launch(pending.fileName)
+                    } catch (_: ActivityNotFoundException) {
+                        launchedLegacyDownloadId = null
+                        explorerVm.clearLegacyDownload()
+                    }
+                }
+
+                LaunchedEffect(explorerState.pendingShareIntent) {
+                    val share = explorerState.pendingShareIntent ?: return@LaunchedEffect
+                    explorerVm.clearShareIntent()
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = share.mimeType
+                        putExtra(Intent.EXTRA_STREAM, share.uri)
+                        putExtra(Intent.EXTRA_SUBJECT, share.fileName)
+                        clipData = ClipData.newRawUri(share.fileName, share.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(sendIntent, "Share ${share.fileName}").apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    try {
+                        startActivity(chooser)
+                    } catch (_: ActivityNotFoundException) {
+                        // No installed app handles sharing this MIME type.
                     }
                 }
 
                 NimboApp(
                     state = state,
                     browse = browse,
+                    explorerState = explorerState,
+                    explorerVm = explorerVm,
                     tab = tab,
+                    onPickUploadFiles = ::launchUploadPicker,
                     actions = AppActions(
                         onTestAndSave = viewModel::testAndSave,
                         onAddFolder = ::launchFolderPicker,
@@ -153,6 +200,10 @@ class MainActivity : ComponentActivity() {
             )
         }
         pickFolder.launch(intent)
+    }
+
+    private fun launchUploadPicker() {
+        pickUploadFiles.launch(arrayOf("*/*"))
     }
 
     private fun launchCreateDocument(target: DownloadTarget) {

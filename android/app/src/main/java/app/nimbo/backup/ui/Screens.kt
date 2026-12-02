@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Folder
@@ -28,10 +29,13 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -54,23 +58,47 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.nimbo.backup.ui.explorer.ExplorerOverlayHost
+import app.nimbo.backup.ui.explorer.ExplorerUiState
+import app.nimbo.backup.ui.explorer.ExplorerViewModel
+import app.nimbo.backup.ui.explorer.FilesExplorerScreen
+import app.nimbo.backup.ui.explorer.FilesSubMode
+import app.nimbo.backup.ui.explorer.GalleryExplorerScreen
+import app.nimbo.backup.ui.explorer.LightboxSource
+import app.nimbo.backup.ui.explorer.SearchExplorerScreen
+import app.nimbo.backup.ui.explorer.rememberExplorerDialogState
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
 fun NimboApp(
     state: UiState,
     browse: BrowseState,
+    explorerState: ExplorerUiState,
+    explorerVm: ExplorerViewModel,
     tab: MainTab,
+    onPickUploadFiles: () -> Unit,
     actions: AppActions,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+    val dialogState = rememberExplorerDialogState()
+
+    val showTransientSnackbar: (String) -> Unit = { message ->
+        coroutineScope.launch {
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
     LaunchedEffect(state.snackbar) {
         state.snackbar?.let {
             snackbarHostState.showSnackbar(it)
@@ -78,17 +106,52 @@ fun NimboApp(
         }
     }
 
-    val filesCanGoUp = tab == MainTab.Files && browse.files.folderId.isNotBlank()
+    LaunchedEffect(explorerState.snackbarMessage) {
+        explorerState.snackbarMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            explorerVm.clearSnackbar()
+        }
+    }
+
+    LaunchedEffect(tab) {
+        explorerVm.clearSelection()
+    }
+
+    LaunchedEffect(tab, explorerState.connected) {
+        if (!explorerState.connected) return@LaunchedEffect
+        when (tab) {
+            MainTab.Files -> explorerVm.ensureDriveLoaded()
+            MainTab.Gallery -> explorerVm.ensureGalleryLoaded()
+            else -> Unit
+        }
+    }
+
+    val driveCanGoUp = tab == MainTab.Files &&
+        explorerState.subMode == FilesSubMode.DRIVE &&
+        explorerState.canNavigateUp
+    val filesInSubMode = tab == MainTab.Files &&
+        explorerState.subMode != FilesSubMode.DRIVE
+
     BackHandler(
-        enabled = browse.docViewer != null ||
-            browse.imageViewer != null ||
-            filesCanGoUp ||
-            tab != MainTab.Backups,
+        enabled = !state.loading && state.configured && (
+            explorerState.activePreview != null ||
+                explorerState.detailSheet != null ||
+                explorerState.lightbox != null ||
+                explorerState.isSelectionActive ||
+                driveCanGoUp ||
+                filesInSubMode ||
+                browse.docViewer != null ||
+                tab != MainTab.Backups
+            ),
     ) {
         when {
+            explorerState.activePreview != null -> explorerVm.closePreview()
+            explorerState.detailSheet != null -> explorerVm.closeDetails()
+            explorerState.lightbox != null -> explorerVm.closeLightbox()
+            explorerState.isSelectionActive -> explorerVm.clearSelection()
+            driveCanGoUp -> explorerVm.navigateUp()
+            filesInSubMode -> explorerVm.setSubMode(FilesSubMode.DRIVE)
             browse.docViewer != null -> actions.onCloseDoc()
-            browse.imageViewer != null -> actions.onCloseImageViewer()
-            filesCanGoUp -> actions.onGoToParent()
             tab != MainTab.Backups -> actions.onSelectTab(MainTab.Backups)
         }
     }
@@ -119,7 +182,7 @@ fun NimboApp(
 
     Box(Modifier.fillMaxSize()) {
         Scaffold(
-            topBar = { NimboTopBar(state, browse, tab, actions) },
+            topBar = { NimboTopBar(state, explorerState, explorerVm, tab, actions) },
             bottomBar = {
                 NavigationBar {
                     MainTab.entries.forEach { entry ->
@@ -133,9 +196,49 @@ fun NimboApp(
                 }
             },
             floatingActionButton = {
-                if (tab == MainTab.Backups) {
-                    FloatingActionButton(onClick = { actions.onAddFolder() }) {
-                        Icon(Icons.Default.Add, contentDescription = "Add folder")
+                when {
+                    tab == MainTab.Backups -> {
+                        FloatingActionButton(onClick = { actions.onAddFolder() }) {
+                            Icon(Icons.Default.Add, contentDescription = "Add folder")
+                        }
+                    }
+
+                    tab == MainTab.Files &&
+                        explorerState.connected &&
+                        explorerState.subMode == FilesSubMode.DRIVE &&
+                        explorerState.canWriteCurrentFolder &&
+                        !explorerState.isSelectionActive -> {
+                        var addMenuExpanded by remember { mutableStateOf(false) }
+                        Box {
+                            FloatingActionButton(onClick = { addMenuExpanded = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "Add to folder")
+                            }
+                            DropdownMenu(
+                                expanded = addMenuExpanded,
+                                onDismissRequest = { addMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Upload files") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.UploadFile, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        addMenuExpanded = false
+                                        onPickUploadFiles()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New folder") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        addMenuExpanded = false
+                                        dialogState.openNewFolder()
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -143,20 +246,77 @@ fun NimboApp(
         ) { padding ->
             when (tab) {
                 MainTab.Backups -> FolderScreen(Modifier.padding(padding), state, actions)
-                MainTab.Files -> FilesScreen(
-                    Modifier.padding(padding),
-                    state,
-                    browse.files,
-                    browse.downloading,
-                    actions,
+                MainTab.Files -> FilesExplorerScreen(
+                    state = explorerState,
+                    onSelectSubMode = explorerVm::setSubMode,
+                    onOpenStats = { dialogState.openStats(explorerVm) },
+                    onOpenFolder = explorerVm::openFolder,
+                    onNavigateUp = explorerVm::navigateUp,
+                    onRefreshDrive = explorerVm::refreshDrive,
+                    onLoadMoreDrive = explorerVm::loadMoreDrive,
+                    onSetViewLayout = explorerVm::setViewLayout,
+                    onSetSort = explorerVm::setSort,
+                    onUploadClick = onPickUploadFiles,
+                    onCreateFolderClick = dialogState::openNewFolder,
+                    onCancelUpload = explorerVm::cancelUpload,
+                    onOpenNode = explorerVm::openNode,
+                    onOpenDetails = explorerVm::openDetails,
+                    onDownloadFile = explorerVm::downloadNode,
+                    onShareFile = explorerVm::shareFileExternally,
+                    onCreateShareLink = dialogState::openCreateShare,
+                    onRenameNode = dialogState::openRename,
+                    onMoveNode = { node -> explorerVm.openMovePicker(setOf(node.id)) },
+                    onDeleteNode = dialogState::openDeleteSingle,
+                    onToggleSelection = explorerVm::toggleSelection,
+                    onSelectAll = explorerVm::selectAll,
+                    onClearSelection = explorerVm::clearSelection,
+                    onBatchDownload = explorerVm::downloadSelected,
+                    onBatchMove = explorerVm::openMovePicker,
+                    onBatchDelete = { ids -> dialogState.openDeleteBatch(ids, explorerState) },
+                    onRefreshRecent = explorerVm::refreshRecent,
+                    onOpenRecentMedia = { items, startFileId ->
+                        explorerVm.openLightboxFromItems(items, startFileId, LightboxSource.RECENT)
+                    },
+                    onOpenFile = explorerVm::openFile,
+                    onRefreshShares = explorerVm::refreshShares,
+                    onEditShareExpiry = dialogState::openEditShare,
+                    onRevokeShare = { share -> explorerVm.revokeShare(share.id) },
+                    onShareUrlCopied = { showTransientSnackbar("Share link copied") },
+                    modifier = Modifier.padding(padding),
                 )
-                MainTab.Gallery -> GalleryScreen(
-                    Modifier.padding(padding),
-                    browse.gallery,
-                    browse.downloading,
-                    actions,
+                MainTab.Gallery -> GalleryExplorerScreen(
+                    state = explorerState,
+                    onSelectFilter = explorerVm::setGalleryFilter,
+                    onRefresh = explorerVm::refreshGallery,
+                    onLoadMore = explorerVm::loadMoreGallery,
+                    onOpenMedia = explorerVm::openLightboxFromGallery,
+                    onToggleSelection = explorerVm::toggleSelection,
+                    onSelectAll = explorerVm::selectAll,
+                    onClearSelection = explorerVm::clearSelection,
+                    onBatchDownload = explorerVm::downloadSelected,
+                    onBatchMove = explorerVm::openMovePicker,
+                    onBatchDelete = { ids -> dialogState.openDeleteBatch(ids, explorerState) },
+                    modifier = Modifier.padding(padding),
                 )
-                MainTab.Search -> SearchScreen(Modifier.padding(padding), browse.search, actions)
+                MainTab.Search -> SearchExplorerScreen(
+                    state = explorerState,
+                    onQueryChange = explorerVm::updateSearchQuery,
+                    onClearQuery = explorerVm::clearSearch,
+                    onRetry = { explorerVm.updateSearchQuery(explorerState.searchQuery) },
+                    onOpenFolderInDrive = { folderId ->
+                        explorerVm.openFolder(folderId)
+                        explorerVm.setSubMode(FilesSubMode.DRIVE)
+                        actions.onSelectTab(MainTab.Files)
+                    },
+                    onOpenSearchMedia = { items, startFileId ->
+                        explorerVm.openLightboxFromItems(items, startFileId, LightboxSource.SEARCH)
+                    },
+                    onOpenFile = explorerVm::openFile,
+                    onOpenDetails = explorerVm::openDetails,
+                    onDownloadFile = explorerVm::downloadNode,
+                    onShareFile = explorerVm::shareFileExternally,
+                    modifier = Modifier.padding(padding),
+                )
                 MainTab.Vault -> VaultScreen(Modifier.padding(padding), state, browse.vault, actions)
             }
         }
@@ -164,9 +324,12 @@ fun NimboApp(
         browse.docViewer?.let { viewer ->
             DocViewerOverlay(viewer, actions)
         }
-        browse.imageViewer?.let { item ->
-            MediaViewerOverlay(item, browse.downloading, actions)
-        }
+
+        ExplorerOverlayHost(
+            state = explorerState,
+            vm = explorerVm,
+            dialogState = dialogState,
+        )
     }
 }
 
@@ -211,21 +374,28 @@ private fun tabIcon(tab: MainTab) = when (tab) {
 @Composable
 private fun NimboTopBar(
     state: UiState,
-    browse: BrowseState,
+    explorerState: ExplorerUiState,
+    explorerVm: ExplorerViewModel,
     tab: MainTab,
     actions: AppActions,
 ) {
     val title = when (tab) {
         MainTab.Backups -> "Nimbo"
-        MainTab.Files -> browse.files.folderName
+        MainTab.Files -> when (explorerState.subMode) {
+            FilesSubMode.DRIVE -> explorerState.currentFolderName.ifBlank { "My Drive" }
+            FilesSubMode.RECENT -> "Recent"
+            FilesSubMode.SHARES -> "Shared Links"
+        }
         MainTab.Gallery -> "Gallery"
         MainTab.Search -> "Search"
         MainTab.Vault -> "Vault"
     }
     val subtitle = when {
         tab == MainTab.Backups -> state.serverUrl.substringAfter("://")
-        tab == MainTab.Files && browse.files.breadcrumbs.isNotEmpty() ->
-            browse.files.breadcrumbs.joinToString(" / ") { it.name }
+        tab == MainTab.Files && explorerState.subMode == FilesSubMode.DRIVE && explorerState.breadcrumbs.isNotEmpty() ->
+            explorerState.breadcrumbs.joinToString(" / ") { it.name }
+        tab == MainTab.Files && explorerState.backupScope -> "Backup scope"
+        tab == MainTab.Gallery && explorerState.backupScope -> "Backup scope"
         tab == MainTab.Vault && state.backupScope == true -> "Read-only · backup token"
         tab == MainTab.Vault -> "Read-only"
         else -> ""
@@ -233,13 +403,18 @@ private fun NimboTopBar(
     TopAppBar(
         title = {
             Column {
-                Text(title)
+                Text(
+                    title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (subtitle.isNotBlank()) {
                     Text(
                         subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -254,10 +429,18 @@ private fun NimboTopBar(
                         Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Disconnect")
                     }
                 }
-                MainTab.Files -> IconButton(onClick = { actions.onRefreshFiles() }) {
+                MainTab.Files -> IconButton(
+                    onClick = {
+                        when (explorerState.subMode) {
+                            FilesSubMode.DRIVE -> explorerVm.refreshDrive()
+                            FilesSubMode.RECENT -> explorerVm.refreshRecent()
+                            FilesSubMode.SHARES -> explorerVm.refreshShares()
+                        }
+                    },
+                ) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh files")
                 }
-                MainTab.Gallery -> IconButton(onClick = { actions.onLoadGallery(true) }) {
+                MainTab.Gallery -> IconButton(onClick = { explorerVm.refreshGallery() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh gallery")
                 }
                 MainTab.Vault -> IconButton(onClick = { actions.onLoadVault(true) }) {
