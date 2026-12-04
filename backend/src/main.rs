@@ -66,7 +66,7 @@ async fn run() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let cfg = config::Config::from_env()?;
+    let mut cfg = config::Config::from_env()?;
     std::fs::create_dir_all(cfg.vault_dir())?;
     std::fs::create_dir_all(cfg.files_dir())?;
     std::fs::create_dir_all(cfg.upload_tmp_dir())?;
@@ -98,6 +98,11 @@ async fn run() -> anyhow::Result<()> {
             anyhow::anyhow!("could not initialise password verifier: {}", err.message)
         })?;
 
+    // Move the bootstrap token out of the long-lived config and into state so it
+    // can be dropped once setup completes (see routes::setup::complete_setup).
+    let setup_token = cfg.setup_token.take();
+    let setup_token_required = setup_token.is_some();
+
     let state = Arc::new(state::AppState {
         pool: pool.clone(),
         cfg: cfg.clone(),
@@ -105,6 +110,8 @@ async fn run() -> anyhow::Result<()> {
         login_limiter: Default::default(),
         password_semaphore: Arc::new(tokio::sync::Semaphore::new(auth::PASSWORD_HASH_CONCURRENCY)),
         dummy_password_hash,
+        setup_token: std::sync::Mutex::new(setup_token),
+        setup_token_required,
     });
 
     if let Err(err) = routes::docs::reindex_all(&state).await {

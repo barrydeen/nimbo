@@ -61,7 +61,13 @@ fn config_json(cfg: Option<&LlmConfig>) -> Value {
     }
 }
 
-pub async fn get_llm(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+pub async fn get_llm(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<Value>, ApiError> {
+    // Provider configuration (base URLs, model ids, key presence) is admin-only,
+    // consistent with the mutating settings routes.
+    require_admin(&user)?;
     Ok(Json(config_json(
         agent::load_config(&state).await?.as_ref(),
     )))

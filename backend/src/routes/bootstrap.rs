@@ -23,7 +23,7 @@ pub async fn bootstrap(
 
     Ok(Json(json!({
         "setup_complete": setup_complete,
-        "setup_token_required": state.cfg.setup_token.is_some(),
+        "setup_token_required": state.setup_token_required,
         "instance_name": instance_name,
         "user": user,
     })))

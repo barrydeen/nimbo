@@ -87,6 +87,10 @@
 	let shareExpiry: 'never' | '1h' | '1d' | '7d' | '30d' = 'never';
 	let shareCreated: ShareLink | null = null;
 	let shareExisting: ShareLink[] = [];
+	// Share tokens are only returned once, at creation. Keep the ones created
+	// in this session so "Copy link"/"Open" keep working for them; older links
+	// must be revoked and recreated to recover a URL.
+	let knownShareTokens: Record<string, string> = {};
 	let shareBusy = false;
 	let shareError = '';
 	let shareTrigger: HTMLElement | null = null;
@@ -786,6 +790,7 @@
 				shareCreated = res.share;
 				shareExisting = [res.share, ...shareExisting];
 			}
+			if (res.share.token) knownShareTokens[res.share.id] = res.share.token;
 			if (selected && selected.item.id === res.share.target_id) {
 				selected = { ...selected, shares: [res.share, ...selected.shares] };
 			}
@@ -800,8 +805,17 @@
 		}
 	}
 
+	function shareLinkToken(share: ShareLink): string | null {
+		return share.token ?? knownShareTokens[share.id] ?? null;
+	}
+
 	async function copyShare(share: ShareLink) {
-		const absolute = `${location.origin}/s/${share.token}`;
+		const token = shareLinkToken(share);
+		if (!token) {
+			flash('For privacy the link is only shown when created — revoke and create a new link to get a URL.');
+			return;
+		}
+		const absolute = `${location.origin}/s/${token}`;
 		try {
 			await navigator.clipboard.writeText(absolute);
 			flash('Share link copied');
@@ -1508,8 +1522,12 @@
 								</span>
 								<span class="share-actions">
 									{#if share.status === 'active'}
-										<button class="btn ghost" on:click={() => copyShare(share)}>Copy link</button>
-										<a class="btn ghost" href={`/s/${share.token}`} target="_blank" rel="noreferrer">Open</a>
+										{#if shareLinkToken(share)}
+											<button class="btn ghost" on:click={() => copyShare(share)}>Copy link</button>
+											<a class="btn ghost" href={`/s/${shareLinkToken(share)}`} target="_blank" rel="noreferrer">Open</a>
+										{:else}
+											<span class="muted-note" title="Tokens are only shown at creation">URL shown at creation</span>
+										{/if}
 										<button class="btn ghost" on:click={() => changeShareExpiry(share)}>Expiry</button>
 										<button class="btn danger" on:click={() => revokeShare(share)}>Revoke</button>
 									{:else}
@@ -1747,7 +1765,7 @@
 						<input
 							class="input mono"
 							readonly
-							value={`${origin}/s/${shareCreated.token}`}
+							value={shareCreated.token ? `${origin}/s/${shareCreated.token}` : ""}
 						/>
 						<button class="btn" on:click={() => copyShare(shareCreated!)}>Copy</button>
 					</div>

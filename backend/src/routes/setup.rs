@@ -31,12 +31,17 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, A
     Ok(Json(json!({
         "setup_complete": setup_complete(&state).await?,
         "instance_name": instance_name(&state).await?,
-        "setup_token_required": state.cfg.setup_token.is_some(),
+        "setup_token_required": state.setup_token_required,
     })))
 }
 
 fn verify_setup_token(state: &AppState, supplied: Option<&str>) -> Result<(), ApiError> {
-    check_setup_token(state.cfg.setup_token.as_deref(), supplied)
+    let configured = state
+        .setup_token
+        .lock()
+        .map_err(|_| ApiError::internal("setup state unavailable"))?
+        .clone();
+    check_setup_token(configured.as_deref(), supplied)
 }
 
 fn check_setup_token(configured: Option<&str>, supplied: Option<&str>) -> Result<(), ApiError> {
@@ -128,6 +133,14 @@ pub async fn complete_setup(
         .await?;
 
     tx.commit().await?;
+
+    // The bootstrap secret has served its purpose; drop it from memory for the
+    // rest of the process lifetime. (The container environment variable, if
+    // one was used, remains visible to the process environment — operators
+    // should remove it from the compose file after first run.)
+    if let Ok(mut guard) = state.setup_token.lock() {
+        guard.take();
+    }
 
     let token = auth::create_session(&state.pool, &user_id, state.cfg.session_ttl_secs).await?;
     let cookie = auth::session_cookie(&token, state.cfg.session_ttl_secs, state.cfg.secure_cookies);
