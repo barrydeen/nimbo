@@ -1,4 +1,9 @@
-use crate::{auth, db, error::ApiError, state::AppState, util::json_response};
+use crate::{
+    auth, db,
+    error::ApiError,
+    state::AppState,
+    util::{json_response, sha256_hex},
+};
 use axum::{extract::State, http::StatusCode, response::Response, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,20 +36,27 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, A
     Ok(Json(json!({
         "setup_complete": setup_complete(&state).await?,
         "instance_name": instance_name(&state).await?,
-        "setup_token_required": state.cfg.setup_token.is_some(),
+        "setup_token_required": state.setup_token_required,
     })))
 }
 
 fn verify_setup_token(state: &AppState, supplied: Option<&str>) -> Result<(), ApiError> {
-    check_setup_token(state.cfg.setup_token.as_deref(), supplied)
+    let configured = state
+        .setup_token
+        .lock()
+        .map_err(|_| ApiError::internal("setup state unavailable"))?
+        .clone();
+    check_setup_token(configured.as_deref(), supplied)
 }
 
-fn check_setup_token(configured: Option<&str>, supplied: Option<&str>) -> Result<(), ApiError> {
-    let Some(expected) = configured else {
+/// `expected` is the SHA-256 hex of the configured bootstrap token (state never
+/// retains the plaintext). Comparison is hashed on both sides in constant time.
+fn check_setup_token(expected_hash: Option<&str>, supplied: Option<&str>) -> Result<(), ApiError> {
+    let Some(expected) = expected_hash else {
         return Ok(());
     };
-    let supplied = supplied.unwrap_or("");
-    if !auth::constant_time_eq(supplied, expected) {
+    let supplied_hash = sha256_hex(supplied.unwrap_or("").as_bytes());
+    if !auth::constant_time_eq(&supplied_hash, expected) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "a valid setup token is required",
@@ -129,6 +141,15 @@ pub async fn complete_setup(
 
     tx.commit().await?;
 
+    // The bootstrap verifier has served its purpose; drop it from memory for
+    // the rest of the process lifetime. (The deployment environment variable,
+    // if one was used, remains visible to the process environment — operators
+    // should remove it from the compose file after first run; a restart with
+    // setup already complete never loads it back into state.)
+    if let Ok(mut guard) = state.setup_token.lock() {
+        guard.take();
+    }
+
     let token = auth::create_session(&state.pool, &user_id, state.cfg.session_ttl_secs).await?;
     let cookie = auth::session_cookie(&token, state.cfg.session_ttl_secs, state.cfg.secure_cookies);
 
@@ -154,10 +175,15 @@ mod tests {
 
     #[test]
     fn configured_setup_token_fails_closed() {
-        let configured = Some("0123456789abcdef");
-        assert!(check_setup_token(configured, Some("0123456789abcdef")).is_ok());
-        assert!(check_setup_token(configured, Some("0123456789abcdee")).is_err());
-        assert!(check_setup_token(configured, None).is_err());
-        assert!(check_setup_token(configured, Some("")).is_err());
+        // State stores only the SHA-256 verifier of the bootstrap token.
+        let token = "0123456789abcdef";
+        let expected_hash = sha256_hex(token.as_bytes());
+        let expected = Some(expected_hash.as_str());
+        assert!(check_setup_token(expected, Some(token)).is_ok());
+        assert!(check_setup_token(expected, Some("0123456789abcdee")).is_err());
+        assert!(check_setup_token(expected, None).is_err());
+        assert!(check_setup_token(expected, Some("")).is_err());
+        // A plaintext token must not verify against its own hash position.
+        assert!(check_setup_token(Some(token), Some(token)).is_err());
     }
 }

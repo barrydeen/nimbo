@@ -548,6 +548,28 @@ Nimbo applies embedded migrations automatically at startup. Migrations are
 forward-only. An older image must not run against a database migrated by a newer
 image.
 
+### Share-token migration notes (migration 0007)
+
+Migration `0007` moves share links to hashed tokens. On the first startup after
+upgrading, a one-time backfill hashes every legacy share token, assigns each
+share a fresh opaque management ID, and remaps legacy audit rows that recorded
+the old plaintext token. Existing public links keep working; the backfill runs
+before the server accepts traffic and fails startup if it cannot complete.
+
+Client-visible changes after the migration:
+
+- The raw share URL is returned **only** in the `POST /api/shares` create
+  response. Save it at creation; it cannot be re-derived later.
+- `GET /api/shares`, `GET /api/files/{id}`, `PATCH /api/shares/{id}` and
+  `DELETE /api/shares/{id}` return `token: ""` and `url: ""` (empty strings,
+  never null) plus the new management `id`. Bundled web and Android clients are
+  updated in the same release; older Android builds before this release decode
+  them fine but show no Copy/Open actions for links created before the upgrade.
+- `audit_log` targets for share events reference management IDs, never tokens.
+- If `NIMBO_SETUP_TOKEN` is still set in the environment of an already-set-up
+  instance, upgrading no longer loads it into application memory — but remove
+  it from the compose `.env` after first run regardless.
+
 ### Upgrade procedure
 
 1. Read the release notes for schema, configuration and API changes.

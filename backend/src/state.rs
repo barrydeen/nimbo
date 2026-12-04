@@ -16,4 +16,11 @@ pub struct AppState {
     /// Hash of a random throwaway password, verified for unknown usernames so
     /// user enumeration does not get a cheap timing signal.
     pub dummy_password_hash: String,
+    /// The one-time bootstrap secret for `POST /api/setup`. Moved out of
+    /// `Config` at startup and `take()`n after setup completes so it is not
+    /// retained in memory for the rest of the process lifetime.
+    pub setup_token: Mutex<Option<String>>,
+    /// Whether `NIMBO_SETUP_TOKEN` was configured at startup. Kept separately
+    /// because the token value itself is dropped after first use.
+    pub setup_token_required: bool,
 }

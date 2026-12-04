@@ -1245,8 +1245,11 @@ private fun ShareLinkDetailCard(
     onRevokeShare: () -> Unit,
 ) {
     val isRevoked = share.status.equals("revoked", ignoreCase = true)
+    // Server sends token/url only in the create response; every other response
+    // carries empty strings. Offer Copy/Open only when a real link is known.
+    val hasLink = share.token.isNotBlank()
     val publicUrl = client?.sharePublicUrl(share.token)
-        ?: share.url.ifBlank { "/s/${share.token}" }
+        ?: share.url.ifBlank { if (hasLink) "/s/${share.token}" else "" }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -1284,16 +1287,24 @@ private fun ShareLinkDetailCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                TextButton(
-                    onClick = { onCopyLink(publicUrl) },
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                if (hasLink && !isRevoked) {
+                    TextButton(
+                        onClick = { onCopyLink(publicUrl) },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy link")
+                    }
+                } else if (!isRevoked) {
+                    Text(
+                        text = "Link shown at creation",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text("Copy link")
                 }
                 if (!isRevoked) {
                     TextButton(

@@ -28,6 +28,12 @@ pub struct ShareRow {
     pub revoked_at: Option<i64>,
     pub last_accessed_at: Option<i64>,
     pub access_count: i64,
+    /// `sha256(raw token)`. The raw token is shown once at creation and is
+    /// never persisted; the row id is a random management handle that is safe
+    /// to expose in the authenticated UI. Rust never reads this field — it is
+    /// only ever compared in SQL.
+    #[allow(dead_code)]
+    pub token_hash: Option<String>,
 }
 
 impl ShareRow {
@@ -107,8 +113,12 @@ impl PublicFile {
 pub fn share_json(share: &ShareRow, target_name: Option<&str>, target_path: Option<&str>) -> Value {
     json!({
         "id": share.id,
-        "token": share.id,
-        "url": format!("/s/{}", share.id),
+        // The raw token is only present in the create response. Every other
+        // response carries EMPTY STRINGS (not null): first-party clients model
+        // these as non-nullable strings, and explicit nulls broke the Android
+        // decoder. Clients must treat an empty token/url as "shown at creation".
+        "token": Value::String(String::new()),
+        "url": Value::String(String::new()),
         "target_type": share.target_type,
         "target_id": share.target_id,
         "target_name": target_name,
@@ -174,10 +184,11 @@ pub async fn create_share(
 
     let token = auth::new_token().0;
     sqlx::query(
-        "INSERT INTO shares (id, target_type, target_id, created_by, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO shares (id, token_hash, target_type, target_id, created_by, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&token)
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::util::sha256_hex(token.as_bytes()))
     .bind(&req.target_type)
     .bind(&req.target_id)
     .bind(&user.id)
@@ -187,11 +198,15 @@ pub async fn create_share(
     .await?;
     tx.commit().await?;
 
-    audit(&state, &user.id, "shares.create", &token).await;
-    let share = load_share(&state, &token).await?;
-    Ok(Json(
-        json!({ "share": share_json(&share, Some(&node.name), None) }),
-    ))
+    // Only an opaque handle is auditable; the raw token never reaches the log.
+    let share = load_share_by_token(&state, &token).await?;
+    let mut payload = share_json(&share, Some(&node.name), None);
+    // The raw token is returned exactly once, in the create response. Every
+    // other response (list/update/revoke) carries only the management id.
+    payload["token"] = Value::String(token.clone());
+    payload["url"] = Value::String(format!("/s/{}", token));
+    audit(&state, &user.id, "shares.create", &share.id).await;
+    Ok(Json(json!({ "share": payload })))
 }
 
 type ShareListRow = (
@@ -258,6 +273,7 @@ pub async fn list_shares(
                     revoked_at,
                     last_accessed_at,
                     access_count,
+                    token_hash: None,
                 };
                 share_json(&share, target_name.as_deref(), target_path.as_deref())
             },
@@ -274,9 +290,21 @@ async fn load_share(state: &AppState, id: &str) -> Result<ShareRow, ApiError> {
         .ok_or_else(|| ApiError::not_found("share link not found"))
 }
 
-async fn load_share_conn(conn: &mut SqliteConnection, id: &str) -> Result<ShareRow, ApiError> {
-    sqlx::query_as::<_, ShareRow>("SELECT * FROM shares WHERE id = ?")
-        .bind(id)
+/// Resolves a presented bearer token against its stored hash. The raw token is
+/// never a database key.
+async fn load_share_by_token(state: &AppState, token: &str) -> Result<ShareRow, ApiError> {
+    let hash = crate::util::sha256_hex(token.as_bytes());
+    sqlx::query_as::<_, ShareRow>("SELECT * FROM shares WHERE token_hash = ?")
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("share link not found"))
+}
+
+async fn load_share_conn(conn: &mut SqliteConnection, token: &str) -> Result<ShareRow, ApiError> {
+    let hash = crate::util::sha256_hex(token.as_bytes());
+    sqlx::query_as::<_, ShareRow>("SELECT * FROM shares WHERE token_hash = ?")
+        .bind(&hash)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("share link not found"))
@@ -518,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn share_responses_carry_no_credential() {
+        let share = ShareRow {
+            id: "0f0e9d8c-1111-2222-3333-444455556666".into(),
+            target_type: "file".into(),
+            target_id: "n".into(),
+            created_by: None,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            last_accessed_at: None,
+            access_count: 0,
+            token_hash: Some("abc".into()),
+        };
+        let value = share_json(&share, Some("doc.md"), None);
+        // Empty strings (not null): first-party clients decode token/url as
+        // non-nullable strings, and an explicit null breaks the Android client.
+        assert_eq!(value["token"], "");
+        assert_eq!(value["url"], "");
+        // The management id is a random handle, never the credential itself.
+        assert_ne!(value["id"], "abc");
+    }
+
+    #[test]
     fn active_share_validation_rejects_revoked_and_expired() {
         let mut share = ShareRow {
             id: "t".into(),
@@ -529,6 +580,7 @@ mod tests {
             revoked_at: None,
             last_accessed_at: None,
             access_count: 0,
+            token_hash: None,
         };
         assert!(validate_active(&share).is_ok());
         share.revoked_at = Some(1);
@@ -575,6 +627,7 @@ mod tests {
                 revoked_at: None,
                 last_accessed_at: None,
                 access_count: 0,
+                token_hash: None,
             },
             target: SummaryNode {
                 id: "shared".into(),
