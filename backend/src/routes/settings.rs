@@ -65,8 +65,10 @@ pub async fn get_llm(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
 ) -> Result<Json<Value>, ApiError> {
-    // Provider configuration (base URLs, model ids, key presence) is admin-only,
-    // consistent with the mutating settings routes.
+    // Provider configuration (base URLs, model ids, key presence) is admin-ROLE
+    // only — deliberately identical to the mutating settings routes. Full-scope
+    // device tokens inherit their owner's role, so an admin-issued device token
+    // reads settings too; that is role parity, not a browser-session check.
     require_admin(&user)?;
     Ok(Json(config_json(
         agent::load_config(&state).await?.as_ref(),

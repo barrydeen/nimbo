@@ -33,19 +33,29 @@ pub async fn init(data_dir: &Path) -> Result<SqlitePool> {
 
 /// Legacy shares stored the raw bearer token as the row primary key. Migration
 /// 0007 added `token_hash`; this one-time backfill (which SQLite cannot express
-/// in SQL) hashes each plaintext token and replaces the primary key with a
-/// fresh random id. Existing public links keep working because token lookups
-/// compare `sha256(presented token)` against `token_hash`.
+/// in SQL) hashes each plaintext token, replaces the primary key with a fresh
+/// random id, and remaps any `audit_log` rows that still reference the old
+/// plaintext token (e.g. legacy `shares.create`/`shares.revoke` events) to the
+/// new opaque management id. Existing public links keep working because token
+/// lookups compare `sha256(presented token)` against `token_hash`.
 async fn backfill_share_token_hashes(pool: &SqlitePool) -> Result<()> {
-    let legacy: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM shares WHERE token_hash IS NULL")
-            .fetch_all(pool)
-            .await?;
+    let legacy: Vec<(String,)> = sqlx::query_as("SELECT id FROM shares WHERE token_hash IS NULL")
+        .fetch_all(pool)
+        .await?;
     for (old_id,) in legacy {
         let mut tx = pool.begin().await?;
+        let new_id = uuid::Uuid::new_v4().to_string();
         sqlx::query("UPDATE shares SET id = ?, token_hash = ? WHERE id = ?")
-            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&new_id)
             .bind(crate::util::sha256_hex(old_id.as_bytes()))
+            .bind(&old_id)
+            .execute(&mut *tx)
+            .await?;
+        // Legacy audit rows recorded the raw bearer token as the target.
+        // Remap them to the new management id so no live credential remains
+        // in the audit trail.
+        sqlx::query("UPDATE audit_log SET target = ? WHERE target = ?")
+            .bind(&new_id)
             .bind(&old_id)
             .execute(&mut *tx)
             .await?;

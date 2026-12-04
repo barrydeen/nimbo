@@ -806,7 +806,7 @@
 	}
 
 	function shareLinkToken(share: ShareLink): string | null {
-		return share.token ?? knownShareTokens[share.id] ?? null;
+		return share.token || knownShareTokens[share.id] || null;
 	}
 
 	async function copyShare(share: ShareLink) {

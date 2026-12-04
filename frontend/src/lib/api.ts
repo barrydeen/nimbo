@@ -97,10 +97,11 @@ export type FileDetails = {
 
 export type ShareLink = {
 	id: string;
-	/** The raw bearer token is only present on the create response; the server
-	 *  stores a hash and never returns it again (shown once, like device tokens). */
-	token: string | null;
-	url: string | null;
+	/** The raw token is only present on the create response. Every other
+	 *  response carries empty strings (never null — first-party clients decode
+	 *  these as non-nullable strings); treat '' as "shown at creation". */
+	token: string;
+	url: string;
 	target_type: 'file' | 'folder';
 	target_id: string;
 	target_name: string | null;

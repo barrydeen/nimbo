@@ -113,10 +113,12 @@ impl PublicFile {
 pub fn share_json(share: &ShareRow, target_name: Option<&str>, target_path: Option<&str>) -> Value {
     json!({
         "id": share.id,
-        // The raw token is only present in the create response; list/update
-        // responses intentionally carry no usable credential.
-        "token": Value::Null,
-        "url": Value::Null,
+        // The raw token is only present in the create response. Every other
+        // response carries EMPTY STRINGS (not null): first-party clients model
+        // these as non-nullable strings, and explicit nulls broke the Android
+        // decoder. Clients must treat an empty token/url as "shown at creation".
+        "token": Value::String(String::new()),
+        "url": Value::String(String::new()),
         "target_type": share.target_type,
         "target_id": share.target_id,
         "target_name": target_name,
@@ -196,20 +198,14 @@ pub async fn create_share(
     .await?;
     tx.commit().await?;
 
-    // Only a short prefix is auditable; the raw token never reaches the log.
-    audit(
-        &state,
-        &user.id,
-        "shares.create",
-        &format!("{}…", &token[..12]),
-    )
-    .await;
+    // Only an opaque handle is auditable; the raw token never reaches the log.
     let share = load_share_by_token(&state, &token).await?;
     let mut payload = share_json(&share, Some(&node.name), None);
     // The raw token is returned exactly once, in the create response. Every
     // other response (list/update/revoke) carries only the management id.
     payload["token"] = Value::String(token.clone());
     payload["url"] = Value::String(format!("/s/{}", token));
+    audit(&state, &user.id, "shares.create", &share.id).await;
     Ok(Json(json!({ "share": payload })))
 }
 
@@ -564,8 +560,10 @@ mod tests {
             token_hash: Some("abc".into()),
         };
         let value = share_json(&share, Some("doc.md"), None);
-        assert!(value["token"].is_null());
-        assert!(value["url"].is_null());
+        // Empty strings (not null): first-party clients decode token/url as
+        // non-nullable strings, and an explicit null breaks the Android client.
+        assert_eq!(value["token"], "");
+        assert_eq!(value["url"], "");
         // The management id is a random handle, never the credential itself.
         assert_ne!(value["id"], "abc");
     }

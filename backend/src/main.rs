@@ -98,9 +98,26 @@ async fn run() -> anyhow::Result<()> {
             anyhow::anyhow!("could not initialise password verifier: {}", err.message)
         })?;
 
-    // Move the bootstrap token out of the long-lived config and into state so it
-    // can be dropped once setup completes (see routes::setup::complete_setup).
-    let setup_token = cfg.setup_token.take();
+    // Move the bootstrap token out of the long-lived config. Two rules:
+    // - If setup is already complete, the secret is dead weight — never load
+    //   it into state at all (a restart with NIMBO_SETUP_TOKEN still in the
+    //   environment must not put the value back into application memory).
+    // - While setup is pending, keep only a SHA-256 verifier in state; the
+    //   plaintext exists solely in the deployment environment (which the
+    //   operator controls and should scrub after first run).
+    let setup_complete =
+        sqlx::query_as::<_, (String,)>("SELECT value FROM settings WHERE key = 'setup_complete'")
+            .fetch_optional(&pool)
+            .await?
+            .map(|row| row.0 == "true")
+            .unwrap_or(false);
+    let setup_token = if setup_complete {
+        None
+    } else {
+        cfg.setup_token
+            .take()
+            .map(|token| util::sha256_hex(token.as_bytes()))
+    };
     let setup_token_required = setup_token.is_some();
 
     let state = Arc::new(state::AppState {

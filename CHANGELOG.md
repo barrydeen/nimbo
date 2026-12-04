@@ -57,6 +57,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Quick start and configuration docs now describe effective document, upload
   and public-archive limits accurately
 
+- Share links use hashed tokens at rest with opaque management IDs: the raw
+  share token is returned only once, in the `POST /api/shares` create response;
+  list, file-details, update and revoke responses now carry empty `token`/`url`
+  strings (never null) plus the management `id`. Migration `0007` adds
+  `shares.token_hash`; the one-time startup backfill hashes legacy rows,
+  assigns new management IDs, and remaps legacy `audit_log` rows that recorded
+  the old plaintext token. Existing public links continue to work. Clients
+  should offer Copy/Open only for links whose token they received at creation
+  (web UI and Android app updated in step)
+- `GET /api/settings/llm` now requires the admin role, matching the mutating
+  settings routes
+- `NIMBO_SETUP_TOKEN` is held only as a SHA-256 verifier while setup is
+  pending, is released from memory when setup completes, and is not loaded at
+  all when the instance starts already set up; the deployment environment may
+  still contain the original value and should be scrubbed after first run
+- Agent chat context escapes vault metadata (paths, titles, link text, hints)
+  and untrusted document/selection text, and guarantees delimited blocks keep
+  their closing markers when the context byte cap truncates them
+
 ### Security
 
 - First-run setup supports a mandatory `NIMBO_SETUP_TOKEN`; remote setup must
